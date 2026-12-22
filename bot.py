@@ -14,6 +14,14 @@ load_dotenv()
 env = os.environ
 ADMIN = int(env["ADMIN_ID"])
 PRICE = Decimal(env["STAR_PRICE"])
+
+def read_cookies(raw):
+    """Принимает 'a=1; b=2' или JSON."""
+    raw = raw.strip().strip('"')
+    if raw.startswith("{"): return raw
+    return dict(p.strip().split("=", 1) for p in raw.split(";") if "=" in p)
+
+COOKIES = read_cookies(env["FRAGMENT_COOKIES"])
 bot, dp = Bot(env["BOT_TOKEN"]), Dispatcher()
 dp.message.filter(F.chat.type == "private")
 fragment_lock = asyncio.Lock()  # один кошелёк: покупки строго по очереди
@@ -193,7 +201,7 @@ async def confirm(c: CallbackQuery):
     try:
         async with fragment_lock:
             async with pyfragment.FragmentClient(seed=env["TON_SEED"], api_key=env["TONAPI_KEY"],
-                    cookies=env["FRAGMENT_COOKIES"], wallet_version=env.get("WALLET_VERSION", "V5R1")) as f:
+                    cookies=COOKIES, wallet_version=env.get("WALLET_VERSION", "V5R1")) as f:
                 res = await f.purchase_stars("@" + name, amount=n)
     except (pyfragment.RecipientError, pyfragment.TransactionError, pyfragment.CookieError,
             pyfragment.ConfigurationError, pyfragment.VerificationError) as e:
