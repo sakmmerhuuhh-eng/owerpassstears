@@ -1,0 +1,5 @@
+aiogram>=3.13,<4
+aiohttp
+pyfragment==2026.6.0
+pyXRocketAPI==1.0.0
+python-dotenv

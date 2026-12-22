@@ -1,0 +1,241 @@
+import asyncio, logging, os, re, sqlite3
+from decimal import Decimal, InvalidOperation
+
+import aiohttp, pyfragment
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, Message, InlineKeyboardMarkup as Markup, InlineKeyboardButton as Btn
+from dotenv import load_dotenv
+from pyXRocketAPI import xRocketPayAPI
+
+load_dotenv()
+env = os.environ
+ADMIN = int(env["ADMIN_ID"])
+PRICE = Decimal(env["STAR_PRICE"])
+bot, dp = Bot(env["BOT_TOKEN"]), Dispatcher()
+dp.message.filter(F.chat.type == "private")
+fragment_lock = asyncio.Lock()  # один кошелёк: покупки строго по очереди
+
+volume = env.get("RAILWAY_VOLUME_MOUNT_PATH")
+if env.get("RAILWAY_ENVIRONMENT") and not volume:
+    raise SystemExit("Подключите Volume в Railway, иначе балансы сотрутся при обновлении")
+db = sqlite3.connect(os.path.join(volume or ".", "bot.db"), isolation_level=None)  # деньги храним в копейках
+db.executescript("""
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, bal INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS pays(id INTEGER PRIMARY KEY, user INT, amt INT, method TEXT, ext TEXT, status TEXT DEFAULT 'new');
+CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, user INT, target TEXT, stars INT, amt INT, status TEXT DEFAULT 'draft', tx TEXT);
+""")
+
+class S(StatesGroup):
+    amount = State(); receipt = State(); target = State(); stars = State()
+
+def kb(*rows):
+    return Markup(inline_keyboard=[[Btn(text=t, callback_data=d) if not d.startswith("http") else Btn(text=t, url=d) for t, d in r] for r in rows])
+
+def uah(k): return f"{k / 100:.2f} грн"
+MENU = kb([("⭐ Купить звёзды", "buy")], [("💰 Пополнить", "top")], [("👤 Баланс", "bal")])
+
+def move(table, rid, old, new):
+    """Атомарная смена статуса: защищает от двойных нажатий."""
+    return db.execute(f"UPDATE {table} SET status=? WHERE id=? AND status=?", (new, rid, old)).rowcount == 1
+
+def credit(pid, old="new"):
+    with db:
+        db.execute("BEGIN")
+        if not move("pays", pid, old, "paid"): return None
+        user, amt = db.execute("SELECT user,amt FROM pays WHERE id=?", (pid,)).fetchone()
+        db.execute("UPDATE users SET bal=bal+? WHERE id=?", (amt, user))
+    return user, amt
+
+def refund(oid, old):
+    with db:
+        db.execute("BEGIN")
+        if not move("orders", oid, old, "refunded"): return None
+        user, amt = db.execute("SELECT user,amt FROM orders WHERE id=?", (oid,)).fetchone()
+        db.execute("UPDATE users SET bal=bal+? WHERE id=?", (amt, user))
+    return user
+
+@dp.message(Command("start", "cancel"))
+async def start(m: Message, state: FSMContext):
+    await state.clear()
+    db.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (m.from_user.id,))
+    await m.answer("Owerpass Stars ⭐", reply_markup=MENU)
+
+@dp.callback_query(F.data == "bal")
+async def balance(c: CallbackQuery):
+    row = db.execute("SELECT bal FROM users WHERE id=?", (c.from_user.id,)).fetchone()
+    await c.answer(f"Баланс: {uah(row[0] if row else 0)}", show_alert=True)
+
+# ---------- пополнение ----------
+@dp.callback_query(F.data == "top")
+async def top(c: CallbackQuery, state: FSMContext):
+    await state.set_state(S.amount)
+    await c.message.answer("Сумма пополнения в грн (от 20):"); await c.answer()
+
+@dp.message(S.amount, F.text)
+async def amount(m: Message, state: FSMContext):
+    try:
+        value = Decimal(m.text.replace(",", ".")).quantize(Decimal("0.01"))
+        assert 20 <= value <= 100000
+    except (InvalidOperation, AssertionError):
+        return await m.answer("Введите число от 20 до 100000")
+    await state.update_data(amt=int(value * 100))
+    await m.answer("Способ оплаты:", reply_markup=kb([("CryptoBot", "pay:cb"), ("xRocket", "pay:xr")], [("Карта", "pay:card")]))
+
+async def cryptobot(method, **params):
+    async with aiohttp.ClientSession(headers={"Crypto-Pay-API-Token": env["CRYPTOBOT_TOKEN"]}) as s:
+        async with s.post(f"https://pay.crypt.bot/api/{method}", json=params) as r:
+            data = await r.json()
+    if not data["ok"]: raise RuntimeError(data)
+    return data["result"]
+
+@dp.callback_query(F.data.startswith("pay:"))
+async def pay(c: CallbackQuery, state: FSMContext):
+    amt = (await state.get_data()).get("amt")
+    if not amt: return await c.answer("Начните заново: /start", show_alert=True)
+    await state.clear(); await c.answer()
+    method, value = c.data[4:], f"{amt / 100:.2f}"
+    pid = db.execute("INSERT INTO pays(user,amt,method) VALUES(?,?,?)", (c.from_user.id, amt, method)).lastrowid
+    if method == "card":
+        await state.set_state(S.receipt); await state.update_data(pid=pid)
+        return await c.message.answer(f"Переведите {value} грн на карту:\n{env['CARD']}\n\nЗатем пришлите скриншот чека.")
+    try:
+        if method == "cb":
+            inv = await cryptobot("createInvoice", currency_type="fiat", fiat="UAH", amount=value)
+            ext, url = inv["invoice_id"], inv["bot_invoice_url"]
+        else:
+            client = xRocketPayAPI(token=env["XROCKET_TOKEN"])
+            inv = await asyncio.to_thread(client.create_invoice, price_currency="UAH", price_amount=value)
+            ext, url = inv.id, inv.links.web_link
+    except Exception:
+        logging.exception("invoice")
+        return await c.message.answer("Не удалось создать счёт, попробуйте другой способ.")
+    db.execute("UPDATE pays SET ext=? WHERE id=?", (str(ext), pid))
+    await c.message.answer(f"Счёт на {value} грн", reply_markup=kb([("Оплатить", url)], [("Проверить оплату", f"chk:{pid}")]))
+
+@dp.callback_query(F.data.startswith("chk:"))
+async def check(c: CallbackQuery):
+    pid = int(c.data[4:])
+    row = db.execute("SELECT method,ext FROM pays WHERE id=? AND user=? AND status='new'", (pid, c.from_user.id)).fetchone()
+    if not row: return await c.answer("Счёт уже зачислен или не найден", show_alert=True)
+    try:
+        if row[0] == "cb":
+            items = (await cryptobot("getInvoices", invoice_ids=row[1]))["items"]
+            paid = any(str(i["invoice_id"]) == row[1] and i["status"] == "paid" for i in items)
+        else:
+            client = xRocketPayAPI(token=env["XROCKET_TOKEN"])
+            paid = (await asyncio.to_thread(client.get_invoice_info, invoice_id=row[1])).status == "paid"
+    except Exception:
+        logging.exception("check")
+        return await c.answer("Ошибка проверки, попробуйте позже", show_alert=True)
+    if not paid: return await c.answer("Оплата пока не найдена", show_alert=True)
+    if credit(pid): await c.message.edit_text("✅ Баланс пополнен", reply_markup=MENU)
+
+@dp.message(S.receipt, F.photo | F.document)
+async def receipt(m: Message, state: FSMContext):
+    pid = (await state.get_data())["pid"]
+    await state.clear()
+    if not move("pays", pid, "new", "review"): return
+    amt = db.execute("SELECT amt FROM pays WHERE id=?", (pid,)).fetchone()[0]
+    await m.copy_to(ADMIN)
+    await bot.send_message(ADMIN, f"Пополнение #{pid}: {uah(amt)}, id {m.from_user.id}\nПроверьте поступление в банке!",
+                           reply_markup=kb([("✅ Пришло", f"adm:ok:{pid}"), ("❌ Нет", f"adm:no:{pid}")]))
+    await m.answer("Чек отправлен на проверку.")
+
+# ---------- покупка ----------
+@dp.callback_query(F.data == "buy")
+async def buy(c: CallbackQuery, state: FSMContext):
+    await state.clear(); await c.answer()
+    await c.message.answer("Кому звёзды?", reply_markup=kb([("Себе", "to:me"), ("Другому", "to:other")]))
+
+async def ask_stars(msg, state, target):
+    await state.update_data(target=target); await state.set_state(S.stars)
+    await msg.answer(f"Сколько звёзд для @{target}? (от 50)\nЦена: {PRICE} грн за 1 ⭐")
+
+@dp.callback_query(F.data.startswith("to:"))
+async def to(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    if c.data == "to:me":
+        if c.from_user.username: return await ask_stars(c.message, state, c.from_user.username)
+        return await c.message.answer("У вас нет username. Задайте его в настройках Telegram.")
+    await state.set_state(S.target)
+    await c.message.answer("Введите @username получателя:")
+
+@dp.message(S.target, F.text)
+async def target(m: Message, state: FSMContext):
+    name = m.text.strip().removeprefix("https://t.me/").lstrip("@")
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", name): return await m.answer("Неверный username")
+    await ask_stars(m, state, name)
+
+@dp.message(S.stars, F.text)
+async def stars(m: Message, state: FSMContext):
+    if not re.fullmatch(r"\d{2,6}", m.text) or int(m.text) < 50: return await m.answer("Целое число от 50 до 999999")
+    n, name = int(m.text), (await state.get_data())["target"]
+    amt = int((PRICE * n * 100).to_integral_value(rounding="ROUND_UP"))
+    await state.clear()
+    oid = db.execute("INSERT INTO orders(user,target,stars,amt) VALUES(?,?,?,?)", (m.from_user.id, name, n, amt)).lastrowid
+    await m.answer(f"{n} ⭐ для @{name}\nК оплате: {uah(amt)}", reply_markup=kb([("✅ Купить", f"ok:{oid}")]))
+
+@dp.callback_query(F.data.startswith("ok:"))
+async def confirm(c: CallbackQuery):
+    oid = int(c.data[3:])
+    with db:
+        db.execute("BEGIN")
+        row = db.execute("SELECT target,stars,amt FROM orders WHERE id=? AND user=? AND status='draft'", (oid, c.from_user.id)).fetchone()
+        if not row: return await c.answer("Заказ уже обработан")
+        name, n, amt = row
+        enough = db.execute("UPDATE users SET bal=bal-? WHERE id=? AND bal>=?", (amt, c.from_user.id, amt)).rowcount
+        if enough: move("orders", oid, "draft", "pending")
+    if not enough: return await c.answer("Недостаточно средств", show_alert=True)
+    await c.answer(); await c.message.edit_text("⏳ Покупаем звёзды…")
+    try:
+        async with fragment_lock:
+            async with pyfragment.FragmentClient(seed=env["TON_SEED"], api_key=env["TONAPI_KEY"],
+                    cookies=env["FRAGMENT_COOKIES"], wallet_version=env.get("WALLET_VERSION", "V5R1")) as f:
+                res = await f.purchase_stars("@" + name, amount=n)
+    except (pyfragment.RecipientError, pyfragment.TransactionError, pyfragment.CookieError,
+            pyfragment.ConfigurationError, pyfragment.VerificationError) as e:
+        # точно ничего не отправлено: возвращаем деньги
+        refund(oid, "pending")
+        await bot.send_message(ADMIN, f"Заказ #{oid} отменён: {type(e).__name__}: {e}")
+        return await c.message.answer("Не получилось, деньги возвращены на баланс.", reply_markup=MENU)
+    except Exception as e:
+        # транзакция могла уйти: НЕ возвращаем автоматически
+        logging.exception("purchase")
+        await review(oid, f"{type(e).__name__}: {e}")
+        return await c.message.answer("Заказ на ручной проверке, поддержка скоро ответит.")
+    db.execute("UPDATE orders SET status='done', tx=? WHERE id=?", (res.transaction_id, oid))
+    await c.message.answer(f"✅ {n} ⭐ отправлены @{name}", reply_markup=MENU)
+
+# ---------- админ ----------
+async def review(oid, reason):
+    move("orders", oid, "pending", "review")
+    info = db.execute("SELECT user,target,stars,amt FROM orders WHERE id=?", (oid,)).fetchone()
+    await bot.send_message(ADMIN, f"⚠️ Заказ #{oid} {info}\n{reason}\nСначала проверьте историю кошелька!",
+                           reply_markup=kb([("Звёзды ушли", f"adm:done:{oid}"), ("Вернуть деньги", f"adm:ref:{oid}")]))
+
+@dp.callback_query(F.data.startswith("adm:"), F.from_user.id == ADMIN)
+async def admin(c: CallbackQuery):
+    _, act, rid = c.data.split(":"); rid = int(rid)
+    user, text = None, ""
+    if act == "ok" and (r := credit(rid, "review")): user, text = r[0], "✅ Баланс пополнен"
+    elif act == "no" and move("pays", rid, "review", "rejected"):
+        user, text = db.execute("SELECT user FROM pays WHERE id=?", (rid,)).fetchone()[0], "❌ Платёж не найден"
+    elif act == "done" and move("orders", rid, "review", "done"):
+        user, text = db.execute("SELECT user FROM orders WHERE id=?", (rid,)).fetchone()[0], "✅ Звёзды отправлены"
+    elif act == "ref" and (user := refund(rid, "review")): text = "Деньги возвращены на баланс"
+    if not user: return await c.answer("Уже обработано")
+    await c.message.edit_reply_markup(); await c.answer("Готово")
+    await bot.send_message(user, text, reply_markup=MENU)
+
+async def main():
+    logging.basicConfig(level=logging.INFO)
+    # заказы, прерванные перезапуском
+    for (oid,) in db.execute("SELECT id FROM orders WHERE status IN ('pending','review')").fetchall():
+        await review(oid, "Не завершён до перезапуска")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
