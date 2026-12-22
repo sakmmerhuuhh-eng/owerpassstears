@@ -1,4 +1,4 @@
-import asyncio, logging, os, re, sqlite3
+import asyncio, hashlib, hmac, logging, os, re, sqlite3
 from decimal import Decimal, InvalidOperation
 
 import aiohttp, pyfragment
@@ -165,7 +165,8 @@ async def panel_action(c: CallbackQuery, state: FSMContext):
     elif what == "wallet":
         try:
             async with fragment() as f: info = await f.get_wallet()
-            await c.message.answer(f"👛 {info}\n\nСверьте адрес с кошельком в приложении!")
+            seed, kind = seed_info()
+            await c.message.answer(f"👛 {info}\n\nФраза: {len(seed.split())} слов, формат {kind}\nСверьте адрес с кошельком в приложении!")
         except Exception as e:
             await c.message.answer(f"❌ {type(e).__name__}: {e}")
     elif what == "cast":
@@ -265,9 +266,17 @@ async def receipt(m: Message, state: FSMContext):
     await m.answer("Чек отправлен на проверку.")
 
 # ---------- покупка ----------
+def seed_info():
+    """Чистит фразу и сам определяет её формат: TON или BIP-39 (multichain)."""
+    words = re.findall(r"[a-z]+", env["TON_SEED"].lower())
+    entropy = hmac.new(" ".join(words).encode(), b"", hashlib.sha512).digest()
+    is_ton = len(words) == 24 and hashlib.pbkdf2_hmac("sha512", entropy, b"TON seed version", 390)[0] == 0
+    return " ".join(words), "ton" if is_ton else "multichain"
+
 def fragment():
-    return pyfragment.FragmentClient(seed=env["TON_SEED"].strip(), api_key=env["TONAPI_KEY"], cookies=COOKIES,
-        wallet_version=env.get("WALLET_VERSION", "V5R1"), mnemonic_type=env.get("MNEMONIC_TYPE", "ton").lower())
+    seed, kind = seed_info()
+    return pyfragment.FragmentClient(seed=seed, api_key=env["TONAPI_KEY"], cookies=COOKIES,
+        wallet_version=env.get("WALLET_VERSION", "V5R1"), mnemonic_type=kind)
 
 async def ask_stars(msg, state, target):
     await state.update_data(target=target); await state.set_state(S.stars)
