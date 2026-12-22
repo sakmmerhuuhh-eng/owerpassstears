@@ -6,12 +6,12 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message, InlineKeyboardMarkup as Markup, InlineKeyboardButton as Btn, ReplyKeyboardMarkup, KeyboardButton, FSInputFile
+from aiogram.types import CallbackQuery, Message, InlineKeyboardMarkup as Markup, InlineKeyboardButton as Btn, ReplyKeyboardMarkup, KeyboardButton, FSInputFile, CopyTextButton
 from dotenv import load_dotenv
 from pyXRocketAPI import xRocketPayAPI
 
 load_dotenv()
-env = os.environ
+env = {k: v.strip().strip('"') for k, v in os.environ.items()}  # убираем случайные пробелы и кавычки
 ADMIN = int(env["ADMIN_ID"])
 PRICE = Decimal(env["STAR_PRICE"])
 
@@ -40,16 +40,26 @@ CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, user INT, target TEXT,
 class S(StatesGroup):
     amount = State(); receipt = State(); target = State(); stars = State(); review = State(); cast = State()
 
+def color(t):
+    """Цвет кнопки: красный - отмена, зелёный - действие, синий - остальное."""
+    if t.startswith(("❌", "↩️")): return "danger"
+    if t.startswith(("✅", "💸", "⭐ Купить", "💰")): return "success"
+    return "primary"
+
 def kb(*rows):
-    return Markup(inline_keyboard=[[Btn(text=t, callback_data=d) if not d.startswith("http") else Btn(text=t, url=d) for t, d in r] for r in rows])
+    return Markup(inline_keyboard=[[Btn(text=t, style=color(t), **({"url": d} if d.startswith("http") else {"callback_data": d})) for t, d in r] for r in rows])
+
+CANCEL = [("❌ Отмена", "x")]
+LINE = "━━━━━━━━━━━━━━"
 
 def uah(k): return f"{k / 100:.2f} грн"
 CHANNEL = env.get("CHANNEL", "@owerpass_store")
 B_BUY, B_TOP, B_ME, B_REV, B_ADM = "⭐ Купить звёзды", "💰 Пополнить", "👤 Профиль", "📝 Отзывы", "⚙️ Админ-панель"
+B_HELP = "🆘 Помощь"
 
 def menu(uid):
-    rows = [[B_BUY], [B_TOP, B_ME], [B_REV]] + ([[B_ADM]] if uid == ADMIN else [])
-    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=t) for t in r] for r in rows], resize_keyboard=True)
+    rows = [[B_BUY], [B_TOP, B_ME], [B_REV, B_HELP]] + ([[B_ADM]] if uid == ADMIN else [])
+    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=t, style=color(t)) for t in r] for r in rows], resize_keyboard=True)
 
 async def banner(msg, name, text, markup=None):
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".png")
@@ -116,7 +126,8 @@ async def buy(m: Message, state: FSMContext):
 @dp.message(F.text == B_TOP)
 async def top(m: Message, state: FSMContext):
     await state.set_state(S.amount)
-    await banner(m, "top", "💰 Введите сумму пополнения в грн (от 20):")
+    await banner(m, "top", f"💰 Пополнение баланса\n{LINE}\n👇 Выберите сумму или напишите свою (от 20 грн)",
+                 kb([("💵 50 грн", "am:50"), ("💵 100 грн", "am:100")], [("💵 250 грн", "am:250"), ("💵 500 грн", "am:500")], CANCEL))
 
 @dp.message(F.text == B_ME)
 async def profile(m: Message, state: FSMContext):
@@ -125,6 +136,18 @@ async def profile(m: Message, state: FSMContext):
     bal = db.execute("SELECT bal FROM users WHERE id=?", (uid,)).fetchone()[0]
     n, total = db.execute("SELECT COUNT(*), COALESCE(SUM(stars),0) FROM orders WHERE user=? AND status='done'", (uid,)).fetchone()
     await m.answer(f"👤 Профиль\n\n🆔 {uid}\n💳 Баланс: {uah(bal)}\n📦 Заказов: {n}\n⭐ Куплено звёзд: {total}", reply_markup=menu(uid))
+
+@dp.message(F.text == B_HELP)
+async def help_(m: Message, state: FSMContext):
+    await state.clear()
+    sup = env.get("SUPPORT", "").lstrip("@")
+    await m.answer(f"🆘 Как купить звёзды\n{LINE}\n1️⃣ Нажмите «💰 Пополнить»\n2️⃣ Оплатите удобным способом\n3️⃣ Нажмите «⭐ Купить звёзды»\n4️⃣ Укажите получателя и количество\n{LINE}\n⚡ Звёзды приходят автоматически",
+                   reply_markup=kb([("👨‍💻 Поддержка", f"https://t.me/{sup}")]) if sup else None)
+
+@dp.callback_query(F.data == "x")
+async def cancel(c: CallbackQuery, state: FSMContext):
+    await state.clear(); await c.answer("Отменено")
+    await c.message.delete()
 
 # ---------- отзывы ----------
 @dp.message(F.text == B_REV)
@@ -202,8 +225,17 @@ async def amount(m: Message, state: FSMContext):
         assert 20 <= value <= 100000
     except (InvalidOperation, AssertionError):
         return await m.answer("Введите число от 20 до 100000")
-    await state.update_data(amt=int(value * 100))
-    await m.answer("Способ оплаты:", reply_markup=kb([("CryptoBot", "pay:cb"), ("xRocket", "pay:xr")], [("Карта", "pay:card")]))
+    await choose_method(m, state, int(value * 100))
+
+async def choose_method(msg, state, amt):
+    await state.update_data(amt=amt)
+    await msg.answer(f"🧾 Пополнение на {uah(amt)}\n{LINE}\n👇 Выберите способ оплаты",
+                     reply_markup=kb([("💎 CryptoBot", "pay:cb"), ("🚀 xRocket", "pay:xr")], [("💳 Перевод на карту", "pay:card")], CANCEL))
+
+@dp.callback_query(S.amount, F.data.startswith("am:"))
+async def quick_amount(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await choose_method(c.message, state, int(c.data[3:]) * 100)
 
 async def cryptobot(method, **params):
     async with aiohttp.ClientSession(headers={"Crypto-Pay-API-Token": env["CRYPTOBOT_TOKEN"]}) as s:
@@ -221,20 +253,29 @@ async def pay(c: CallbackQuery, state: FSMContext):
     pid = db.execute("INSERT INTO pays(user,amt,method) VALUES(?,?,?)", (c.from_user.id, amt, method)).lastrowid
     if method == "card":
         await state.set_state(S.receipt); await state.update_data(pid=pid)
-        return await c.message.answer(f"Переведите {value} грн на карту:\n{env['CARD']}\n\nЗатем пришлите скриншот чека.")
+        digits = re.sub(r"\D", "", env["CARD"].split("(")[0])
+        markup = kb(CANCEL)
+        markup.inline_keyboard.insert(0, [Btn(text="📋 Скопировать карту", copy_text=CopyTextButton(text=digits or env["CARD"]), style="primary")])
+        return await c.message.answer(f"💳 Оплата на карту\n{LINE}\n💵 Сумма: {value} грн\n🏦 Карта: {env['CARD']}\n{LINE}\n📸 После перевода пришлите сюда скриншот чека", reply_markup=markup)
     try:
         if method == "cb":
             inv = await cryptobot("createInvoice", currency_type="fiat", fiat="UAH", amount=value)
             ext, url = inv["invoice_id"], inv["bot_invoice_url"]
         else:
+            # счёт в USDT по курсу CryptoBot
+            rates = await cryptobot("getExchangeRates")
+            rate = next(Decimal(r["rate"]) for r in rates if r["source"] == "USDT" and r["target"] == "UAH" and r["is_valid"])
+            usdt = str((Decimal(value) / rate).quantize(Decimal("0.01"), rounding="ROUND_UP"))
             client = xRocketPayAPI(token=env["XROCKET_TOKEN"])
-            inv = await asyncio.to_thread(client.create_invoice, price_currency="UAH", price_amount=value)
+            inv = await asyncio.to_thread(client.create_invoice, price_currency="USDT", price_amount=usdt)
             ext, url = inv.id, inv.links.web_link
-    except Exception:
+    except Exception as e:
         logging.exception("invoice")
-        return await c.message.answer("Не удалось создать счёт, попробуйте другой способ.")
+        await bot.send_message(ADMIN, f"⚠️ Ошибка счёта {method}: {type(e).__name__}: {e}"[:1000])
+        return await c.message.answer("😔 Не удалось создать счёт, попробуйте другой способ.")
     db.execute("UPDATE pays SET ext=? WHERE id=?", (str(ext), pid))
-    await c.message.answer(f"Счёт на {value} грн", reply_markup=kb([("Оплатить", url)], [("Проверить оплату", f"chk:{pid}")]))
+    await c.message.answer(f"🧾 Счёт #{pid}\n{LINE}\n💵 Сумма: {value} грн\n⏳ Статус: ожидает оплаты\n{LINE}\n1️⃣ Нажмите «Оплатить»\n2️⃣ Затем «Проверить оплату»",
+                           reply_markup=kb([("💸 Оплатить", url)], [("🔄 Проверить оплату", f"chk:{pid}")], CANCEL))
 
 @dp.callback_query(F.data.startswith("chk:"))
 async def check(c: CallbackQuery):
@@ -252,7 +293,7 @@ async def check(c: CallbackQuery):
         logging.exception("check")
         return await c.answer("Ошибка проверки, попробуйте позже", show_alert=True)
     if not paid: return await c.answer("Оплата пока не найдена", show_alert=True)
-    if credit(pid): await c.message.edit_text("✅ Баланс пополнен")
+    if credit(pid): await c.message.edit_text(f"✅ Оплата получена!\n💰 Баланс пополнен. Можно покупать звёзды ⭐")
 
 @dp.message(S.receipt, F.photo | F.document)
 async def receipt(m: Message, state: FSMContext):
@@ -263,7 +304,7 @@ async def receipt(m: Message, state: FSMContext):
     await m.copy_to(ADMIN)
     await bot.send_message(ADMIN, f"Пополнение #{pid}: {uah(amt)}, id {m.from_user.id}\nПроверьте поступление в банке!",
                            reply_markup=kb([("✅ Пришло", f"adm:ok:{pid}"), ("❌ Нет", f"adm:no:{pid}")]))
-    await m.answer("Чек отправлен на проверку.")
+    await m.answer("🕐 Чек отправлен на проверку.\nМы сообщим, как только платёж подтвердят ✅")
 
 # ---------- покупка ----------
 def seed_info():
@@ -280,7 +321,9 @@ def fragment():
 
 async def ask_stars(msg, state, target):
     await state.update_data(target=target); await state.set_state(S.stars)
-    await msg.answer(f"Сколько звёзд для @{target}? (от 50)\nЦена: {PRICE} грн за 1 ⭐")
+    packs = [(f"⭐ {n} • {PRICE * n:.0f} грн", f"st:{n}") for n in (50, 100, 250, 500, 1000, 2500)]
+    await msg.answer(f"🎁 Получатель: @{target}\n💵 Цена: {PRICE} грн за 1 ⭐\n{LINE}\n👇 Выберите пакет или напишите число (от 50)",
+                     reply_markup=kb(packs[:2], packs[2:4], packs[4:], CANCEL))
 
 @dp.callback_query(F.data.startswith("to:"))
 async def to(c: CallbackQuery, state: FSMContext):
@@ -300,11 +343,19 @@ async def target(m: Message, state: FSMContext):
 @dp.message(S.stars, F.text)
 async def stars(m: Message, state: FSMContext):
     if not re.fullmatch(r"\d{2,6}", m.text) or int(m.text) < 50: return await m.answer("Целое число от 50 до 999999")
-    n, name = int(m.text), (await state.get_data())["target"]
+    await make_order(m, state, m.from_user.id, int(m.text))
+
+@dp.callback_query(S.stars, F.data.startswith("st:"))
+async def quick_stars(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await make_order(c.message, state, c.from_user.id, int(c.data[3:]))
+
+async def make_order(msg, state, uid, n):
+    name = (await state.get_data())["target"]
     amt = int((PRICE * n * 100).to_integral_value(rounding="ROUND_UP"))
     await state.clear()
-    oid = db.execute("INSERT INTO orders(user,target,stars,amt) VALUES(?,?,?,?)", (m.from_user.id, name, n, amt)).lastrowid
-    await m.answer(f"{n} ⭐ для @{name}\nК оплате: {uah(amt)}", reply_markup=kb([("✅ Купить", f"ok:{oid}")]))
+    oid = db.execute("INSERT INTO orders(user,target,stars,amt) VALUES(?,?,?,?)", (uid, name, n, amt)).lastrowid
+    await msg.answer(f"🧾 Заказ #{oid}\n{LINE}\n🎁 Получатель: @{name}\n⭐ Звёзд: {n}\n💵 К оплате: {uah(amt)}\n{LINE}\nПроверьте юз и подтвердите 👇", reply_markup=kb([("✅ Купить", f"ok:{oid}")], CANCEL))
 
 @dp.callback_query(F.data.startswith("ok:"))
 async def confirm(c: CallbackQuery):
