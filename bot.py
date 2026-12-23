@@ -41,10 +41,11 @@ class S(StatesGroup):
     amount = State(); receipt = State(); target = State(); stars = State(); review = State(); cast = State()
 
 def color(t):
-    """Цвет кнопки: красный - отмена, зелёный - действие, синий - остальное."""
-    if t.startswith(("❌", "↩️")): return "danger"
-    if t.startswith(("✅", "💸", "⭐ Купить", "💰")): return "success"
-    return "primary"
+    """Цветом выделяем только главное, остальные кнопки нейтральные."""
+    if t.startswith(("✅", "💸")): return "success"
+    if t.startswith("⭐ Купить"): return "primary"
+    if t.startswith("❌"): return "danger"
+    return None
 
 def kb(*rows):
     return Markup(inline_keyboard=[[Btn(text=t, style=color(t), **({"url": d} if d.startswith("http") else {"callback_data": d})) for t, d in r] for r in rows])
@@ -255,7 +256,7 @@ async def pay(c: CallbackQuery, state: FSMContext):
         await state.set_state(S.receipt); await state.update_data(pid=pid)
         digits = re.sub(r"\D", "", env["CARD"].split("(")[0])
         markup = kb(CANCEL)
-        markup.inline_keyboard.insert(0, [Btn(text="📋 Скопировать карту", copy_text=CopyTextButton(text=digits or env["CARD"]), style="primary")])
+        markup.inline_keyboard.insert(0, [Btn(text="📋 Скопировать карту", copy_text=CopyTextButton(text=digits or env["CARD"]))])
         return await c.message.answer(f"💳 Оплата на карту\n{LINE}\n💵 Сумма: {value} грн\n🏦 Карта: {env['CARD']}\n{LINE}\n📸 После перевода пришлите сюда скриншот чека", reply_markup=markup)
     try:
         if method == "cb":
@@ -380,6 +381,10 @@ async def confirm(c: CallbackQuery):
         await bot.send_message(ADMIN, f"Заказ #{oid} отменён: {type(e).__name__}: {e}")
         return await c.message.answer("❌ Не получилось, деньги возвращены на баланс.", reply_markup=menu(c.from_user.id))
     except Exception as e:
+        if "Failed to fetch the wallet state" in str(e):  # сбой до отправки: возвращаем деньги
+            refund(oid, "pending")
+            await bot.send_message(ADMIN, f"Заказ #{oid} отменён, проверьте TONAPI_KEY: {e}"[:1000])
+            return await c.message.answer("❌ Не получилось, деньги возвращены на баланс.", reply_markup=menu(c.from_user.id))
         # транзакция могла уйти: НЕ возвращаем автоматически
         logging.exception("purchase")
         await review(oid, f"{type(e).__name__}: {e}")
