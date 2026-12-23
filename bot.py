@@ -192,7 +192,7 @@ async def panel_action(c: CallbackQuery, state: FSMContext):
             seed, kind = seed_info()
             await c.message.answer(f"👛 {info}\n\nФраза: {len(seed.split())} слов, формат {kind}\nСверьте адрес с кошельком в приложении!")
         except Exception as e:
-            await c.message.answer(f"❌ {type(e).__name__}: {e}")
+            await c.message.answer(f"❌ {type(e).__name__}: {e}\n\n🔑 TONAPI_KEY: длина {len(env['TONAPI_KEY'])}, сервис {api_provider()}"[:1500])
     elif what == "cast":
         await state.set_state(S.cast)
         await c.message.answer("📢 Пришлите сообщение для рассылки (текст, фото, видео). Отмена: /cancel")
@@ -269,7 +269,7 @@ async def pay(c: CallbackQuery, state: FSMContext):
             usdt = str((Decimal(value) / rate).quantize(Decimal("0.01"), rounding="ROUND_UP"))
             client = xRocketPayAPI(token=env["XROCKET_TOKEN"])
             inv = await asyncio.to_thread(client.create_invoice, price_currency="USDT", price_amount=usdt)
-            ext, url = inv.id, inv.links.web_link
+            ext, url = inv.id, inv.links.telegramMiniAppLink or inv.links.telegramBotLink or inv.links.webLink
     except Exception as e:
         logging.exception("invoice")
         await bot.send_message(ADMIN, f"⚠️ Ошибка счёта {method}: {type(e).__name__}: {e}"[:1000])
@@ -315,10 +315,14 @@ def seed_info():
     is_ton = len(words) == 24 and hashlib.pbkdf2_hmac("sha512", entropy, b"TON seed version", 390)[0] == 0
     return " ".join(words), "ton" if is_ton else "multichain"
 
+def api_provider():
+    """Ключ TON Center - это 64 символа 0-9/a-f, всё остальное считаем ключом TonAPI."""
+    return "toncenter" if re.fullmatch(r"[0-9a-fA-F]{64}", env["TONAPI_KEY"]) else "tonapi"
+
 def fragment():
     seed, kind = seed_info()
     return pyfragment.FragmentClient(seed=seed, api_key=env["TONAPI_KEY"], cookies=COOKIES,
-        wallet_version=env.get("WALLET_VERSION", "V5R1"), mnemonic_type=kind)
+        wallet_version=env.get("WALLET_VERSION", "V5R1"), mnemonic_type=kind, api_provider=api_provider())
 
 async def ask_stars(msg, state, target):
     await state.update_data(target=target); await state.set_state(S.stars)
