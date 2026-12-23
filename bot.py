@@ -55,6 +55,7 @@ LINE = "━━━━━━━━━━━━━━"
 
 def uah(k): return f"{k / 100:.2f} грн"
 CHANNEL = env.get("CHANNEL", "@owerpass_store")
+REVIEWS = env.get("REVIEWS_CHANNEL", "@OwerpassStarsReviews")
 B_BUY, B_TOP, B_ME, B_REV, B_ADM = "⭐ Купить звёзды", "💰 Пополнить", "👤 Профиль", "📝 Отзывы", "⚙️ Админ-панель"
 B_HELP = "🆘 Помощь"
 
@@ -156,7 +157,7 @@ async def reviews(m: Message, state: FSMContext):
     await state.clear()
     rows = db.execute("SELECT rating,text FROM reviews WHERE ok=1 ORDER BY oid DESC LIMIT 5").fetchall()
     body = "\n\n".join(f"{'⭐' * r}\n{t}" for r, t in rows) or "Пока нет отзывов — станьте первым после покупки!"
-    await m.answer("📝 Последние отзывы\n\n" + body, reply_markup=kb([("📢 Наш канал", f"https://t.me/{CHANNEL.lstrip('@')}")]))
+    await m.answer("📝 Последние отзывы\n\n" + body, reply_markup=kb([("📢 Все отзывы", f"https://t.me/{REVIEWS.lstrip('@')}")]))
 
 @dp.callback_query(F.data.startswith("rate:"))
 async def rate(c: CallbackQuery, state: FSMContext):
@@ -409,7 +410,7 @@ async def admin(c: CallbackQuery):
     if act == "pub":
         row = db.execute("SELECT rating,text FROM reviews WHERE oid=? AND ok=0", (rid,)).fetchone()
         if not row: return await c.answer("Уже опубликован")
-        await bot.send_message(CHANNEL, f"📝 Отзыв клиента\n{'⭐' * row[0]}\n\n{row[1]}")
+        await bot.send_message(REVIEWS, f"📝 Отзыв клиента\n{'⭐' * row[0]}\n\n{row[1]}")
         db.execute("UPDATE reviews SET ok=1 WHERE oid=?", (rid,))
         await c.message.edit_reply_markup()
         return await c.answer("Опубликовано")
