@@ -378,7 +378,16 @@ async def confirm(c: CallbackQuery):
     try:
         async with fragment_lock:
             async with fragment() as f:
+                before = (await f.get_wallet()).gram_balance
+                if before <= 0.1:
+                    raise pyfragment.ConfigurationError("На кошельке бота нет TON")
                 res = await f.purchase_stars("@" + name, amount=n)
+                sent = False
+                for _ in range(12):  # ждём списания до 1 минуты
+                    await asyncio.sleep(5)
+                    if (await f.get_wallet()).gram_balance < before:
+                        sent = True
+                        break
     except (pyfragment.RecipientError, pyfragment.TransactionError, pyfragment.CookieError,
             pyfragment.ConfigurationError, pyfragment.VerificationError) as e:
         # точно ничего не отправлено: возвращаем деньги
@@ -394,10 +403,22 @@ async def confirm(c: CallbackQuery):
         logging.exception("purchase")
         await review(oid, f"{type(e).__name__}: {e}")
         return await c.message.answer("Заказ на ручной проверке, поддержка скоро ответит.")
+    if not (sent and res.confirmed):
+        await review(oid, f"Списание не подтверждено, tx {res.transaction_id}")
+        return await c.message.answer("🕐 Заказ на проверке. Мы сообщим результат.")
     db.execute("UPDATE orders SET status='done', tx=? WHERE id=?", (res.transaction_id, oid))
     await c.message.answer(f"🎉 {n} ⭐ отправлены @{name}!\n\nОцените покупку 👇", reply_markup=kb([(f"{i}⭐", f"rate:{oid}:{i}") for i in range(1, 6)]))
 
 # ---------- админ ----------
+@dp.message(Command("refund"), F.from_user.id == ADMIN)
+async def manual_refund(m: Message):
+    """/refund 7 - вернуть деньги за заказ, ошибочно отмеченный выполненным."""
+    oid = (m.text.split() + [""])[1]
+    user = refund(int(oid), "done") if oid.isdigit() else None
+    if not user: return await m.answer("Формат: /refund номер_заказа (только выполненные)")
+    await bot.send_message(user, f"↩️ Заказ #{oid} не выполнен, деньги возвращены на баланс.")
+    await m.answer("✅ Возвращено")
+
 async def review(oid, reason):
     move("orders", oid, "pending", "review")
     info = db.execute("SELECT user,target,stars,amt FROM orders WHERE id=?", (oid,)).fetchone()
